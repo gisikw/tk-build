@@ -293,7 +293,14 @@ run_pipeline() {
     case "$ticket_status" in
         open) ;; # eligible
         in_progress) die "ticket ${ticket_id} is already in progress" ;;
-        closed)      die "ticket ${ticket_id} is closed" ;;
+        closed)
+            # Check for completion marker to give a more specific message
+            local close_note
+            close_note="$(echo "$ticket_content" | grep -o 'Closed in: [a-f0-9]*' | tail -1)"
+            if [[ -n "$close_note" ]]; then
+                die "ticket ${ticket_id} is closed (${close_note}). Was this ticket reopened by mistake?"
+            fi
+            die "ticket ${ticket_id} is closed" ;;
         blocked)     die "ticket ${ticket_id} is blocked" ;;
         *)           die "ticket ${ticket_id} has unexpected status: ${ticket_status}" ;;
     esac
@@ -437,9 +444,12 @@ run_pipeline() {
             fi
         done
 
-        # Close the ticket
+        # Close the ticket with commit SHA marker
+        local close_sha
+        close_sha="$(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
         $TK close "$ticket_id" 2>/dev/null || true
-        ok "Ticket ${ticket_id} closed"
+        $TK add-note "$ticket_id" "tk-build: SUCCEED — Closed in: ${close_sha}" 2>/dev/null || true
+        ok "Ticket ${ticket_id} closed (${close_sha})"
 
         # on_close: runs after close (deploy, notify, etc.)
         # These may kill this process (e.g. bridge restart) — that's fine,
