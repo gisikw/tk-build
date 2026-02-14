@@ -63,9 +63,11 @@ parse_pipeline() {
     PIPELINE_VERIFY_CMD=""
     STAGE_COUNT=0
     ON_SUCCEED_COUNT=0
+    ON_CLOSE_COUNT=0
 
     local in_stages=false
     local in_on_succeed=false
+    local in_on_close=false
     local stage_idx=-1
     local in_list=""
     local line key val
@@ -77,13 +79,15 @@ parse_pipeline() {
 
         # section headers
         if [[ "$line" =~ ^stages: ]]; then
-            in_stages=true
-            in_on_succeed=false
+            in_stages=true; in_on_succeed=false; in_on_close=false
             continue
         fi
         if [[ "$line" =~ ^on_succeed: ]]; then
-            in_on_succeed=true
-            in_stages=false
+            in_on_succeed=true; in_stages=false; in_on_close=false
+            continue
+        fi
+        if [[ "$line" =~ ^on_close: ]]; then
+            in_on_close=true; in_stages=false; in_on_succeed=false
             continue
         fi
 
@@ -96,8 +100,17 @@ parse_pipeline() {
             fi
         fi
 
+        # on_close list items (  - command)
+        if $in_on_close; then
+            if [[ "$line" =~ ^[[:space:]]*-[[:space:]]*(.*) ]]; then
+                eval "ON_CLOSE_${ON_CLOSE_COUNT}='${BASH_REMATCH[1]}'"
+                ON_CLOSE_COUNT=$((ON_CLOSE_COUNT + 1))
+                continue
+            fi
+        fi
+
         # top-level keys
-        if [[ "$line" =~ ^([a-z_]+):[[:space:]]*(.*) ]] && ! $in_stages && ! $in_on_succeed; then
+        if [[ "$line" =~ ^([a-z_]+):[[:space:]]*(.*) ]] && ! $in_stages && ! $in_on_succeed && ! $in_on_close; then
             key="${BASH_REMATCH[1]}"
             val="${BASH_REMATCH[2]}"
             case "$key" in
@@ -274,6 +287,17 @@ run_pipeline() {
     local title
     title="$(ticket_title "$ticket_content")"
 
+    # Check ticket eligibility — only open tickets can be built
+    local ticket_status
+    ticket_status="$(echo "$ticket_content" | sed -n 's/^status: //p')"
+    case "$ticket_status" in
+        open) ;; # eligible
+        in_progress) die "ticket ${ticket_id} is already in progress" ;;
+        closed)      die "ticket ${ticket_id} is closed" ;;
+        blocked)     die "ticket ${ticket_id} is blocked" ;;
+        *)           die "ticket ${ticket_id} has unexpected status: ${ticket_status}" ;;
+    esac
+
     info "Building: ${BOLD}${title}${RESET} (${ticket_id})"
     info "Pipeline: ${STAGE_COUNT} stages, max retries: ${PIPELINE_MAX_RETRIES}"
     echo ""
@@ -293,6 +317,7 @@ run_pipeline() {
     local prev_output=""
     local outcome="SUCCEED"
     local retries=0
+    local pre_snapshot=""
 
     for ((i = 0; i < STAGE_COUNT; i++)); do
         local name type prompt run on_fail model
@@ -305,6 +330,11 @@ run_pipeline() {
 
         # Use stage model or pipeline default
         [[ -z "$model" ]] && model="$PIPELINE_MODEL"
+
+        # Snapshot working tree before implement stage
+        if [[ "$name" == "implement" ]]; then
+            pre_snapshot="$(git diff --name-only 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null)"
+        fi
 
         local stage_ok=false
         retries=0
@@ -378,11 +408,26 @@ run_pipeline() {
             break
         fi
 
+        # After implement stage: capture changed files
+        if [[ "$name" == "implement" ]] && $stage_ok; then
+            local post_snapshot
+            post_snapshot="$(git diff --name-only 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null)"
+            # Files in post but not in pre are what the implement stage touched
+            local changed_files
+            changed_files="$(comm -13 <(echo "$pre_snapshot" | sort) <(echo "$post_snapshot" | sort))"
+            if [[ -n "$changed_files" ]]; then
+                echo "$changed_files" > "${build_dir}/changed_files.txt"
+                export CHANGED_FILES="$changed_files"
+                info "Implement stage changed $(echo "$changed_files" | wc -l | tr -d ' ') file(s)"
+            fi
+        fi
+
         echo ""
     done
 
-    # On succeed: run finalization commands, then close the ticket
+    # On succeed: run pre-close commands, close ticket, run post-close commands
     if [[ "$outcome" == "SUCCEED" ]]; then
+        # on_succeed: runs before close (commit, push, etc.)
         for ((j = 0; j < ON_SUCCEED_COUNT; j++)); do
             local cmd
             eval "cmd=\"\${ON_SUCCEED_${j}}\""
@@ -392,7 +437,21 @@ run_pipeline() {
             fi
         done
 
+        # Close the ticket
         $TK close "$ticket_id" 2>/dev/null || true
+        ok "Ticket ${ticket_id} closed"
+
+        # on_close: runs after close (deploy, notify, etc.)
+        # These may kill this process (e.g. bridge restart) — that's fine,
+        # the ticket is already closed so we won't loop.
+        for ((j = 0; j < ON_CLOSE_COUNT; j++)); do
+            local cmd
+            eval "cmd=\"\${ON_CLOSE_${j}}\""
+            info "Running (post-close): ${DIM}${cmd}${RESET}"
+            if ! eval "$cmd" 2>&1; then
+                warn "on_close command failed: ${cmd}"
+            fi
+        done
     fi
 
     # Summary
