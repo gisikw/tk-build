@@ -15,10 +15,6 @@ stages:
     run: just test
     on_fail: fail
 
-  - name: invariants
-    prompt: invariants.md
-    on_fail: fail
-
   - name: review
     prompt: review.md
     on_fail: fail

@@ -9,9 +9,12 @@ Look at the git diff of uncommitted changes and evaluate:
 4. **Scope.** Did the implementation stay within the ticket's scope, or did it
    make unrelated changes?
 5. **Tests.** If the codebase has tests, were appropriate tests added/updated?
+6. **Invariants.** Read INVARIANTS.md (if it exists in the project root) and
+   check the diff against every documented contract. These are non-negotiable —
+   a violation is a blocker.
 
 If the changes look good, say so briefly.
 
 If there are problems, describe them clearly. If problems are fixable, fix them.
-If they indicate a fundamental misunderstanding of the ticket, respond with
-`FAIL` on its own line and explain what went wrong.
+If they indicate a fundamental misunderstanding of the ticket or an invariant
+violation, respond with `FAIL` on its own line and explain what went wrong.
