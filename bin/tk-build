@@ -72,6 +72,12 @@ parse_pipeline() {
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
         [[ "$line" =~ ^[[:space:]]*$ ]] && continue
 
+        # stages: header
+        if [[ "$line" =~ ^stages: ]]; then
+            in_stages=true
+            continue
+        fi
+
         # top-level keys
         if [[ "$line" =~ ^([a-z_]+):[[:space:]]*(.*) ]] && ! $in_stages; then
             key="${BASH_REMATCH[1]}"
@@ -81,12 +87,6 @@ parse_pipeline() {
                 max_retries) PIPELINE_MAX_RETRIES="$val" ;;
                 verify)      PIPELINE_VERIFY_CMD="$val" ;;
             esac
-            continue
-        fi
-
-        # stages: header
-        if [[ "$line" =~ ^stages: ]]; then
-            in_stages=true
             continue
         fi
 
@@ -294,37 +294,53 @@ run_pipeline() {
             fi
         done
 
+        # Check for outcome keywords in output, even if the stage "succeeded"
+        # (the LLM can exit 0 while signaling BADLY_DEFINED/BLOCKED in its text)
+        if $stage_ok && [[ "$type" == "prompt" ]]; then
+            # Read first non-empty line to check for keyword signals
+            local first_line
+            first_line="$(echo "$prev_output" | grep -m1 -E '\S' || true)"
+            if [[ "$first_line" =~ ^BADLY_DEFINED ]]; then
+                echo ""
+                outcome="BADLY_DEFINED"
+                warn "Stage ${name} signaled: ticket is not actionable"
+                $TK status "$ticket_id" open 2>/dev/null || true
+                $TK add-note "$ticket_id" "tk-build: BADLY_DEFINED at stage '${name}' — $(echo "$prev_output" | tail -n +2 | head -5)" 2>/dev/null || true
+                break
+            elif [[ "$first_line" =~ ^BLOCKED ]]; then
+                echo ""
+                outcome="BLOCKED"
+                warn "Stage ${name} signaled: dependency identified"
+                $TK add-note "$ticket_id" "tk-build: BLOCKED at stage '${name}' — $(echo "$prev_output" | tail -n +2 | head -5)" 2>/dev/null || true
+                break
+            elif [[ "$first_line" =~ ^FAIL ]]; then
+                echo ""
+                outcome="FAIL"
+                warn "Stage ${name} signaled: failure"
+                $TK status "$ticket_id" open 2>/dev/null || true
+                $TK add-note "$ticket_id" "tk-build: FAIL at stage '${name}' — $(echo "$prev_output" | tail -n +2 | head -5)" 2>/dev/null || true
+                break
+            fi
+        fi
+
         if ! $stage_ok; then
             echo ""
-            # Check for special outcomes in the output
-            if [[ "$prev_output" =~ BADLY_DEFINED ]]; then
-                outcome="BADLY_DEFINED"
-                warn "Ticket is not actionable"
-                $TK status "$ticket_id" open 2>/dev/null || true
-                $TK add-note "$ticket_id" "tk-build: BADLY_DEFINED — ticket needs clarification before implementation" 2>/dev/null || true
-            elif [[ "$prev_output" =~ BLOCKED ]]; then
-                outcome="BLOCKED"
-                warn "New dependency identified"
-                # TODO: parse out blocker ticket IDs and wire up deps
-                $TK add-note "$ticket_id" "tk-build: BLOCKED — dependency identified during build" 2>/dev/null || true
-            else
-                case "$on_fail" in
-                    badly_defined)
-                        outcome="BADLY_DEFINED"
-                        $TK status "$ticket_id" open 2>/dev/null || true
-                        $TK add-note "$ticket_id" "tk-build: BADLY_DEFINED at stage '${name}'" 2>/dev/null || true
-                        ;;
-                    blocked)
-                        outcome="BLOCKED"
-                        $TK add-note "$ticket_id" "tk-build: BLOCKED at stage '${name}'" 2>/dev/null || true
-                        ;;
-                    *)
-                        outcome="FAIL"
-                        $TK status "$ticket_id" open 2>/dev/null || true
-                        $TK add-note "$ticket_id" "tk-build: FAIL at stage '${name}' after $((PIPELINE_MAX_RETRIES + 1)) attempts" 2>/dev/null || true
-                        ;;
-                esac
-            fi
+            case "$on_fail" in
+                badly_defined)
+                    outcome="BADLY_DEFINED"
+                    $TK status "$ticket_id" open 2>/dev/null || true
+                    $TK add-note "$ticket_id" "tk-build: BADLY_DEFINED at stage '${name}'" 2>/dev/null || true
+                    ;;
+                blocked)
+                    outcome="BLOCKED"
+                    $TK add-note "$ticket_id" "tk-build: BLOCKED at stage '${name}'" 2>/dev/null || true
+                    ;;
+                *)
+                    outcome="FAIL"
+                    $TK status "$ticket_id" open 2>/dev/null || true
+                    $TK add-note "$ticket_id" "tk-build: FAIL at stage '${name}' after $((PIPELINE_MAX_RETRIES + 1)) attempts" 2>/dev/null || true
+                    ;;
+            esac
             break
         fi
 

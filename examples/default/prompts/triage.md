@@ -1,19 +1,27 @@
 You are triaging a ticket to determine if it's ready for automated implementation.
 
-Evaluate the ticket and determine:
+**Before concluding anything, investigate the codebase.** Search for relevant
+code, read the files involved, and understand the current implementation. Many
+tickets are terse but perfectly actionable once you see the code they refer to.
+
+Evaluate the ticket:
 
 1. **Is the scope clear?** Can you identify exactly what needs to change?
-2. **Are the files identifiable?** Can you find or infer which files need modification?
-3. **Is it self-contained?** Can this be done without human decisions or clarifications?
-4. **Are there acceptance criteria?** Either explicit or clearly implied?
+   Search the codebase for relevant strings, types, or patterns mentioned in
+   the ticket.
+2. **Are the files identifiable?** Use grep/glob to find them.
+3. **Is it self-contained?** Can this be done without human decisions?
+4. **Are there acceptance criteria?** Either explicit or clearly implied from
+   the current code and the requested change?
 
 If the ticket is actionable, respond with:
 - A brief summary of what needs to be done
 - The files you expect to modify
 - Any assumptions you're making
 
-If the ticket is NOT actionable, respond with `BADLY_DEFINED` on its own line,
-followed by a bullet list of what's missing or unclear.
+Only flag `BADLY_DEFINED` (on its own line, followed by what's missing) if the
+ticket is genuinely ambiguous *after* you've looked at the code. A short ticket
+that points at an obvious change is fine.
 
 If implementing this ticket requires something else to be done first that isn't
 captured in the ticket's dependencies, respond with `BLOCKED` on its own line,
