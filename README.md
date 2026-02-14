@@ -50,6 +50,7 @@ Outcomes are written back to the ticket as notes via `tk add-note`.
 # .tk/pipeline.yml
 model: claude-sonnet-4-5-20250929   # default model for prompt stages
 max_retries: 2                       # retries per stage
+discretion: medium                   # low | medium | high
 
 stages:
   - name: triage
@@ -78,6 +79,17 @@ stages:
 | `run` | string | Shell command (makes it a run stage) |
 | `model` | string | Override the pipeline-level model |
 | `on_fail` | string | Outcome on failure: `fail` (default), `badly_defined`, `blocked` |
+
+### Discretion
+
+The `discretion` setting (pipeline-level) controls how aggressively the agent
+makes assumptions vs. flagging ambiguity:
+
+| Level | Behavior | Good for |
+|-------|----------|----------|
+| `low` | Conservative. Flags anything ambiguous. | Production services, regulated code |
+| `medium` | Investigate first, flag genuine architectural choices. | Most repos (default) |
+| `high` | Make reasonable assumptions, note them, keep moving. | Personal projects, prototyping |
 
 ## Examples
 

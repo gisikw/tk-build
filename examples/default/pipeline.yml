@@ -1,6 +1,7 @@
 # Default build pipeline — triage, implement, verify
 model: claude-sonnet-4-5-20250929
 max_retries: 2
+discretion: medium  # low | medium | high
 
 stages:
   - name: triage

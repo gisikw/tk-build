@@ -59,6 +59,7 @@ parse_pipeline() {
     # Reset globals
     PIPELINE_MODEL=""
     PIPELINE_MAX_RETRIES=2
+    PIPELINE_DISCRETION="medium"
     PIPELINE_VERIFY_CMD=""
     STAGE_COUNT=0
 
@@ -85,6 +86,7 @@ parse_pipeline() {
             case "$key" in
                 model)       PIPELINE_MODEL="$val" ;;
                 max_retries) PIPELINE_MAX_RETRIES="$val" ;;
+                discretion)  PIPELINE_DISCRETION="$val" ;;
                 verify)      PIPELINE_VERIFY_CMD="$val" ;;
             esac
             continue
@@ -176,6 +178,20 @@ run_prompt_stage() {
     if [[ -n "$prev_output" ]]; then
         full_prompt+="## Previous Stage Output\n\n${prev_output}\n\n"
     fi
+    full_prompt+="## Discretion Level: ${PIPELINE_DISCRETION}\n\n"
+    case "$PIPELINE_DISCRETION" in
+        high)
+            full_prompt+="You have HIGH discretion. Make reasonable assumptions and keep moving.\n"
+            full_prompt+="Note your assumptions but don't block on ambiguity that can be resolved\n"
+            full_prompt+="by looking at the code. Bias toward shipping.\n\n" ;;
+        low)
+            full_prompt+="You have LOW discretion. Be conservative. Flag anything ambiguous.\n"
+            full_prompt+="If there are multiple reasonable approaches, signal BADLY_DEFINED rather\n"
+            full_prompt+="than guessing. Prefer asking over assuming.\n\n" ;;
+        *)
+            full_prompt+="You have MEDIUM discretion. Investigate the codebase before flagging issues.\n"
+            full_prompt+="Make assumptions for obvious choices, but flag genuine architectural decisions.\n\n" ;;
+    esac
     full_prompt+="## Instructions\n\n${prompt_text}"
 
     local model_flag=""
