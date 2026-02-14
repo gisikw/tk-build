@@ -18,3 +18,10 @@ stages:
   - name: review
     prompt: review.md
     on_fail: fail
+
+# Commands to run after all stages succeed (before ticket is closed).
+# $TICKET_ID is available for interpolation.
+# on_succeed:
+#   - git add -A
+#   - git commit -m "tk-build: implement ${TICKET_ID}"
+#   - git push

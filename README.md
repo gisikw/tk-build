@@ -68,7 +68,14 @@ stages:
     prompt: review.md
     model: claude-opus-4-6     # override model for this stage
     on_fail: fail
+
+on_succeed:                          # shell commands after all stages pass
+  - git add -A
+  - git commit -m "tk-build: implement ${TICKET_ID}"
+  - git push
 ```
+
+The ticket is automatically closed after `on_succeed` commands complete.
 
 ### Stage Properties
 

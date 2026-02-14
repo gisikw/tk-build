@@ -62,8 +62,10 @@ parse_pipeline() {
     PIPELINE_DISCRETION="medium"
     PIPELINE_VERIFY_CMD=""
     STAGE_COUNT=0
+    ON_SUCCEED_COUNT=0
 
     local in_stages=false
+    local in_on_succeed=false
     local stage_idx=-1
     local in_list=""
     local line key val
@@ -73,14 +75,29 @@ parse_pipeline() {
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
         [[ "$line" =~ ^[[:space:]]*$ ]] && continue
 
-        # stages: header
+        # section headers
         if [[ "$line" =~ ^stages: ]]; then
             in_stages=true
+            in_on_succeed=false
+            continue
+        fi
+        if [[ "$line" =~ ^on_succeed: ]]; then
+            in_on_succeed=true
+            in_stages=false
             continue
         fi
 
+        # on_succeed list items (  - command)
+        if $in_on_succeed; then
+            if [[ "$line" =~ ^[[:space:]]*-[[:space:]]*(.*) ]]; then
+                eval "ON_SUCCEED_${ON_SUCCEED_COUNT}='${BASH_REMATCH[1]}'"
+                ON_SUCCEED_COUNT=$((ON_SUCCEED_COUNT + 1))
+                continue
+            fi
+        fi
+
         # top-level keys
-        if [[ "$line" =~ ^([a-z_]+):[[:space:]]*(.*) ]] && ! $in_stages; then
+        if [[ "$line" =~ ^([a-z_]+):[[:space:]]*(.*) ]] && ! $in_stages && ! $in_on_succeed; then
             key="${BASH_REMATCH[1]}"
             val="${BASH_REMATCH[2]}"
             case "$key" in
@@ -244,6 +261,7 @@ run_shell_stage() {
 # --- main pipeline runner ---
 run_pipeline() {
     local ticket_id="$1"
+    export TICKET_ID="$ticket_id"
 
     # Load pipeline
     parse_pipeline "$PIPELINE_FILE"
@@ -362,6 +380,20 @@ run_pipeline() {
 
         echo ""
     done
+
+    # On succeed: run finalization commands, then close the ticket
+    if [[ "$outcome" == "SUCCEED" ]]; then
+        for ((j = 0; j < ON_SUCCEED_COUNT; j++)); do
+            local cmd
+            eval "cmd=\"\${ON_SUCCEED_${j}}\""
+            info "Running: ${DIM}${cmd}${RESET}"
+            if ! eval "$cmd" 2>&1; then
+                warn "on_succeed command failed: ${cmd}"
+            fi
+        done
+
+        $TK close "$ticket_id" 2>/dev/null || true
+    fi
 
     # Summary
     echo ""
