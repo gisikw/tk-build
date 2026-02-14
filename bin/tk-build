@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+# tk-plugin: Run an automated build pipeline for a ticket
+set -euo pipefail
+
+VERSION="0.1.0"
+PIPELINE_FILE=".tk/pipeline.yml"
+PIPELINE_DIR=".tk/prompts"
+BUILD_DIR=".tk/builds"
+TK="${TK_SCRIPT:-tk}"
+
+# --- colors ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+DIM='\033[2m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+# --- helpers ---
+die()  { echo -e "${RED}error:${RESET} $*" >&2; exit 1; }
+info() { echo -e "${BLUE}▸${RESET} $*"; }
+ok()   { echo -e "${GREEN}✓${RESET} $*"; }
+warn() { echo -e "${YELLOW}⚠${RESET} $*"; }
+
+usage() {
+    cat <<EOF
+tk build — automated ticket implementation pipeline
+
+Usage:
+  tk build <ticket-id>     Run the build pipeline for a ticket
+  tk build init [example]  Initialize .tk/pipeline.yml in current repo
+  tk build list            List available example pipelines
+  tk build --version       Print version
+
+The pipeline is defined in ${PIPELINE_FILE} and prompts live in ${PIPELINE_DIR}/.
+Each stage is either a 'prompt' stage (sent to an LLM) or a 'run' stage
+(executed as a shell command). The executor walks stages sequentially,
+feeding outputs forward, retrying on failure, and updating ticket status.
+
+Outcomes:
+  SUCCEED        — all stages passed, ticket updated
+  FAIL           — a stage failed after max retries
+  BADLY_DEFINED  — triage determined the ticket isn't actionable
+  BLOCKED        — new dependency identified, ticket marked blocked
+EOF
+    exit 0
+}
+
+# --- yaml parsing (minimal, no deps) ---
+# We parse the pipeline.yml with a simple state machine.
+# Supports: top-level scalars, list of stage maps, stage-level scalars/lists.
+# This avoids requiring yq/python as a dependency.
+
+parse_pipeline() {
+    local file="$1"
+    [[ -f "$file" ]] || die "pipeline not found: ${file}\nRun 'tk build init' to create one."
+
+    # Reset globals
+    PIPELINE_MODEL=""
+    PIPELINE_MAX_RETRIES=2
+    PIPELINE_VERIFY_CMD=""
+    STAGE_COUNT=0
+
+    local in_stages=false
+    local stage_idx=-1
+    local in_list=""
+    local line key val
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        # skip comments and blank lines
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+
+        # top-level keys
+        if [[ "$line" =~ ^([a-z_]+):[[:space:]]*(.*) ]] && ! $in_stages; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            case "$key" in
+                model)       PIPELINE_MODEL="$val" ;;
+                max_retries) PIPELINE_MAX_RETRIES="$val" ;;
+                verify)      PIPELINE_VERIFY_CMD="$val" ;;
+            esac
+            continue
+        fi
+
+        # stages: header
+        if [[ "$line" =~ ^stages: ]]; then
+            in_stages=true
+            continue
+        fi
+
+        if $in_stages; then
+            # new stage item (- name: foo)
+            if [[ "$line" =~ ^[[:space:]]*-[[:space:]]*name:[[:space:]]*(.*) ]]; then
+                stage_idx=$((stage_idx + 1))
+                STAGE_COUNT=$((stage_idx + 1))
+                eval "STAGE_${stage_idx}_NAME='${BASH_REMATCH[1]}'"
+                eval "STAGE_${stage_idx}_TYPE='prompt'"
+                eval "STAGE_${stage_idx}_PROMPT=''"
+                eval "STAGE_${stage_idx}_RUN=''"
+                eval "STAGE_${stage_idx}_ON_FAIL='fail'"
+                eval "STAGE_${stage_idx}_MODEL=''"
+                in_list=""
+                continue
+            fi
+
+            # stage properties
+            if [[ "$line" =~ ^[[:space:]]+([a-z_]+):[[:space:]]*(.*) ]]; then
+                key="${BASH_REMATCH[1]}"
+                val="${BASH_REMATCH[2]}"
+                in_list=""
+                [[ $stage_idx -lt 0 ]] && continue
+                case "$key" in
+                    prompt)   eval "STAGE_${stage_idx}_PROMPT='$val'" ; eval "STAGE_${stage_idx}_TYPE='prompt'" ;;
+                    run)      eval "STAGE_${stage_idx}_RUN='$val'" ; eval "STAGE_${stage_idx}_TYPE='run'" ;;
+                    on_fail)  eval "STAGE_${stage_idx}_ON_FAIL='$val'" ;;
+                    model)    eval "STAGE_${stage_idx}_MODEL='$val'" ;;
+                esac
+                continue
+            fi
+        fi
+    done < "$file"
+}
+
+get_stage() {
+    local idx="$1" field="$2"
+    eval "echo \"\${STAGE_${idx}_${field}}\""
+}
+
+# --- ticket helpers ---
+get_ticket() {
+    local id="$1"
+    $TK show "$id" 2>/dev/null || die "ticket not found: $id"
+}
+
+ticket_title() {
+    local content="$1"
+    echo "$content" | sed -n 's/^# //p' | head -1
+}
+
+ticket_body() {
+    local content="$1"
+    echo "$content" | sed '1,/^---$/d' | sed '1,/^---$/d' | sed '/^# /d'
+}
+
+# --- build state ---
+init_build() {
+    local ticket_id="$1"
+    local build_id
+    build_id="$(date +%Y%m%d-%H%M%S)-${ticket_id}"
+    local build_dir="${BUILD_DIR}/${build_id}"
+    mkdir -p "$build_dir"
+    echo "$build_dir"
+}
+
+# --- stage execution ---
+run_prompt_stage() {
+    local stage_name="$1"
+    local prompt_file="$2"
+    local model="$3"
+    local build_dir="$4"
+    local ticket_content="$5"
+    local prev_output="$6"
+
+    local prompt_path="${PIPELINE_DIR}/${prompt_file}"
+    if [[ ! -f "$prompt_path" ]]; then
+        die "prompt file not found: ${prompt_path}"
+    fi
+
+    local prompt_text
+    prompt_text=$(<"$prompt_path")
+
+    # Build the full prompt with ticket context and previous stage output
+    local full_prompt="## Ticket\n\n${ticket_content}\n\n"
+    if [[ -n "$prev_output" ]]; then
+        full_prompt+="## Previous Stage Output\n\n${prev_output}\n\n"
+    fi
+    full_prompt+="## Instructions\n\n${prompt_text}"
+
+    local model_flag=""
+    if [[ -n "$model" ]]; then
+        model_flag="--model $model"
+    fi
+
+    local output_file="${build_dir}/${stage_name}.md"
+
+    info "Running prompt stage: ${BOLD}${stage_name}${RESET}"
+
+    # shellcheck disable=SC2086
+    echo -e "$full_prompt" | claude -p \
+        --output-format text \
+        $model_flag \
+        --allowedTools "Bash Edit Write Read Glob Grep" \
+        --permission-mode bypassPermissions \
+        2>"${build_dir}/${stage_name}.stderr" \
+        >"$output_file" || {
+            warn "claude exited non-zero for stage: ${stage_name}"
+            cat "${build_dir}/${stage_name}.stderr" >&2
+            return 1
+        }
+
+    ok "Stage ${stage_name} complete ($(wc -c < "$output_file") bytes)"
+    cat "$output_file"
+}
+
+run_shell_stage() {
+    local stage_name="$1"
+    local cmd="$2"
+    local build_dir="$3"
+
+    local output_file="${build_dir}/${stage_name}.log"
+
+    info "Running shell stage: ${BOLD}${stage_name}${RESET}"
+    info "${DIM}$ ${cmd}${RESET}"
+
+    if eval "$cmd" >"$output_file" 2>&1; then
+        ok "Stage ${stage_name} passed"
+        cat "$output_file"
+        return 0
+    else
+        warn "Stage ${stage_name} failed (exit $?)"
+        cat "$output_file"
+        return 1
+    fi
+}
+
+# --- main pipeline runner ---
+run_pipeline() {
+    local ticket_id="$1"
+
+    # Load pipeline
+    parse_pipeline "$PIPELINE_FILE"
+
+    [[ $STAGE_COUNT -eq 0 ]] && die "no stages defined in ${PIPELINE_FILE}"
+
+    # Load ticket
+    local ticket_content
+    ticket_content="$(get_ticket "$ticket_id")"
+    local title
+    title="$(ticket_title "$ticket_content")"
+
+    info "Building: ${BOLD}${title}${RESET} (${ticket_id})"
+    info "Pipeline: ${STAGE_COUNT} stages, max retries: ${PIPELINE_MAX_RETRIES}"
+    echo ""
+
+    # Mark ticket in progress
+    $TK start "$ticket_id" 2>/dev/null || true
+
+    # Init build directory
+    local build_dir
+    build_dir="$(init_build "$ticket_id")"
+    info "Build log: ${build_dir}"
+    echo ""
+
+    # Save ticket content for reference
+    echo "$ticket_content" > "${build_dir}/ticket.md"
+
+    local prev_output=""
+    local outcome="SUCCEED"
+    local retries=0
+
+    for ((i = 0; i < STAGE_COUNT; i++)); do
+        local name type prompt run on_fail model
+        name="$(get_stage $i NAME)"
+        type="$(get_stage $i TYPE)"
+        prompt="$(get_stage $i PROMPT)"
+        run="$(get_stage $i RUN)"
+        on_fail="$(get_stage $i ON_FAIL)"
+        model="$(get_stage $i MODEL)"
+
+        # Use stage model or pipeline default
+        [[ -z "$model" ]] && model="$PIPELINE_MODEL"
+
+        local stage_ok=false
+        retries=0
+
+        while (( retries <= PIPELINE_MAX_RETRIES )); do
+            if [[ "$type" == "prompt" ]]; then
+                if prev_output="$(run_prompt_stage "$name" "$prompt" "$model" "$build_dir" "$ticket_content" "$prev_output")"; then
+                    stage_ok=true
+                    break
+                fi
+            elif [[ "$type" == "run" ]]; then
+                if prev_output="$(run_shell_stage "$name" "$run" "$build_dir")"; then
+                    stage_ok=true
+                    break
+                fi
+            fi
+
+            retries=$((retries + 1))
+            if (( retries <= PIPELINE_MAX_RETRIES )); then
+                warn "Retrying stage ${name} (attempt $((retries + 1))/${PIPELINE_MAX_RETRIES})"
+            fi
+        done
+
+        if ! $stage_ok; then
+            echo ""
+            # Check for special outcomes in the output
+            if [[ "$prev_output" =~ BADLY_DEFINED ]]; then
+                outcome="BADLY_DEFINED"
+                warn "Ticket is not actionable"
+                $TK status "$ticket_id" open 2>/dev/null || true
+                $TK add-note "$ticket_id" "tk-build: BADLY_DEFINED — ticket needs clarification before implementation" 2>/dev/null || true
+            elif [[ "$prev_output" =~ BLOCKED ]]; then
+                outcome="BLOCKED"
+                warn "New dependency identified"
+                # TODO: parse out blocker ticket IDs and wire up deps
+                $TK add-note "$ticket_id" "tk-build: BLOCKED — dependency identified during build" 2>/dev/null || true
+            else
+                case "$on_fail" in
+                    badly_defined)
+                        outcome="BADLY_DEFINED"
+                        $TK status "$ticket_id" open 2>/dev/null || true
+                        $TK add-note "$ticket_id" "tk-build: BADLY_DEFINED at stage '${name}'" 2>/dev/null || true
+                        ;;
+                    blocked)
+                        outcome="BLOCKED"
+                        $TK add-note "$ticket_id" "tk-build: BLOCKED at stage '${name}'" 2>/dev/null || true
+                        ;;
+                    *)
+                        outcome="FAIL"
+                        $TK status "$ticket_id" open 2>/dev/null || true
+                        $TK add-note "$ticket_id" "tk-build: FAIL at stage '${name}' after $((PIPELINE_MAX_RETRIES + 1)) attempts" 2>/dev/null || true
+                        ;;
+                esac
+            fi
+            break
+        fi
+
+        echo ""
+    done
+
+    # Summary
+    echo ""
+    echo -e "${BOLD}═══════════════════════════════════════${RESET}"
+    case "$outcome" in
+        SUCCEED)
+            echo -e "  ${GREEN}${BOLD}SUCCEED${RESET} — ${title}"
+            $TK add-note "$ticket_id" "tk-build: SUCCEED — all pipeline stages passed" 2>/dev/null || true
+            ;;
+        FAIL)
+            echo -e "  ${RED}${BOLD}FAIL${RESET} — ${title}"
+            ;;
+        BADLY_DEFINED)
+            echo -e "  ${YELLOW}${BOLD}BADLY_DEFINED${RESET} — ${title}"
+            ;;
+        BLOCKED)
+            echo -e "  ${YELLOW}${BOLD}BLOCKED${RESET} — ${title}"
+            ;;
+    esac
+    echo -e "  Build log: ${build_dir}"
+    echo -e "${BOLD}═══════════════════════════════════════${RESET}"
+
+    return $([ "$outcome" = "SUCCEED" ] && echo 0 || echo 1)
+}
+
+# --- init subcommand ---
+cmd_init() {
+    local example="${1:-default}"
+    local script_dir
+    script_dir="$(dirname "$(readlink -f "$0")")"
+    local examples_dir="${script_dir}/../examples"
+
+    if [[ ! -d "${examples_dir}/${example}" ]]; then
+        die "unknown example: ${example}\nAvailable: $(ls "$examples_dir" 2>/dev/null | tr '\n' ' ')"
+    fi
+
+    if [[ -f "$PIPELINE_FILE" ]]; then
+        die "${PIPELINE_FILE} already exists. Remove it first to reinitialize."
+    fi
+
+    mkdir -p .tk/prompts
+    cp "${examples_dir}/${example}/pipeline.yml" "$PIPELINE_FILE"
+    if [[ -d "${examples_dir}/${example}/prompts" ]]; then
+        cp "${examples_dir}/${example}/prompts/"* "${PIPELINE_DIR}/"
+    fi
+
+    ok "Initialized ${PIPELINE_FILE} from '${example}' example"
+    info "Edit ${PIPELINE_FILE} and prompts in ${PIPELINE_DIR}/ to customize"
+}
+
+cmd_list() {
+    local script_dir
+    script_dir="$(dirname "$(readlink -f "$0")")"
+    local examples_dir="${script_dir}/../examples"
+
+    if [[ ! -d "$examples_dir" ]]; then
+        die "examples directory not found at ${examples_dir}"
+    fi
+
+    echo "Available pipeline examples:"
+    echo ""
+    for dir in "$examples_dir"/*/; do
+        local name
+        name="$(basename "$dir")"
+        local desc=""
+        if [[ -f "${dir}/pipeline.yml" ]]; then
+            desc="$(head -1 "${dir}/pipeline.yml" | sed 's/^# //')"
+        fi
+        echo -e "  ${BOLD}${name}${RESET}  ${DIM}${desc}${RESET}"
+    done
+    echo ""
+    echo "Usage: tk build init [example]"
+}
+
+# --- entrypoint ---
+case "${1:-}" in
+    ""|-h|--help|help)
+        usage
+        ;;
+    --version)
+        echo "tk-build ${VERSION}"
+        ;;
+    init)
+        cmd_init "${2:-default}"
+        ;;
+    list)
+        cmd_list
+        ;;
+    --tk-describe)
+        echo "tk-plugin: Run an automated build pipeline for a ticket"
+        ;;
+    *)
+        run_pipeline "$1"
+        ;;
+esac

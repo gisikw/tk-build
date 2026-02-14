@@ -1,0 +1,19 @@
+# Default build pipeline — triage, implement, verify
+model: claude-sonnet-4-5-20250929
+max_retries: 2
+
+stages:
+  - name: triage
+    prompt: triage.md
+    on_fail: badly_defined
+
+  - name: implement
+    prompt: implement.md
+
+  - name: verify
+    run: just test
+    on_fail: fail
+
+  - name: review
+    prompt: review.md
+    on_fail: fail
