@@ -1,6 +1,6 @@
 # tk-build
 
-A plugin for [ticket](https://github.com/kevinGisi/ticket) that runs automated
+A plugin for [ticket](https://github.com/wedow/ticket) that runs automated
 build pipelines against tickets. Define your pipeline as YAML, drop in prompt
 files, and let an LLM implement your tickets.
 
@@ -69,13 +69,20 @@ stages:
     model: claude-opus-4-6     # override model for this stage
     on_fail: fail
 
-on_succeed:                          # shell commands after all stages pass
-  - git add -A
+on_succeed:                          # runs BEFORE ticket is closed
+  - echo "${CHANGED_FILES}" | xargs git add
+  - git add .tickets/${TICKET_ID}.md
   - git commit -m "tk-build: implement ${TICKET_ID}"
   - git push
+
+on_close:                            # runs AFTER ticket is closed
+  - just deploy                      # safe even if it kills the process
 ```
 
-The ticket is automatically closed after `on_succeed` commands complete.
+The ticket is automatically closed between `on_succeed` and `on_close`. This
+separation matters when a post-close command might kill the build process (e.g.
+restarting a service that's running the build). Since the ticket is already
+closed, it won't be picked up again on restart.
 
 ### Stage Properties
 
@@ -86,6 +93,20 @@ The ticket is automatically closed after `on_succeed` commands complete.
 | `run` | string | Shell command (makes it a run stage) |
 | `model` | string | Override the pipeline-level model |
 | `on_fail` | string | Outcome on failure: `fail` (default), `badly_defined`, `blocked` |
+
+### Lifecycle Hooks
+
+| Hook | When | Use case |
+|------|------|----------|
+| `on_succeed` | After all stages pass, **before** ticket is closed | Commit, push, tag |
+| `on_close` | **After** ticket is closed | Deploy, restart services, notify |
+
+**Environment variables** available to hooks:
+
+| Variable | Description |
+|----------|-------------|
+| `TICKET_ID` | The ticket being built |
+| `CHANGED_FILES` | Files modified by the `implement` stage (newline-separated) |
 
 ### Discretion
 
@@ -123,6 +144,7 @@ Each run creates a timestamped directory under `.tk/builds/` with:
 - `ticket.md` — the ticket content at build time
 - `<stage>.md` / `<stage>.log` — output from each stage
 - `<stage>.stderr` — stderr from claude invocations
+- `changed_files.txt` — files modified by the implement stage
 
 Add `.tk/builds/` to `.gitignore`.
 
